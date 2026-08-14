@@ -157,6 +157,13 @@ python vis_generated_grasp.py --robot_name barrett --input_dir logs/dataset_gene
 python eval_grasp_filtered.py --robot_name barrett --logs_path logs/dataset_generation_20260202_162359/barrett_contactdb/ # --use_gui # replace the logs_path to your log dir
 ```
 
+### OHRA Decoder Initialization
+
+This branch can replace CEDex's random Allegro initialization with a frozen
+OHRA encoder-decoder output while preserving the CEDex loss and optimization
+schedule. See [OHRA_INITIALIZATION.md](OHRA_INITIALIZATION.md) for the pose
+conversion, leakage-free static-grasp protocol, commands, and audited result.
+
 ### Adapt to New Hands
 
 Our CEDex currently supports 1. ShadowHand, 2. Allegro, 3. Barret, 4. Robotiq-3F, 5. Leap Hand. To adapt to new hands, you need to :

@@ -62,20 +62,26 @@ def isaac_main(
     grasps_data: list = None,
     use_gui: bool = False,
     evaluate_diversity: bool = False,
+    robot_name: str = None,
+    object_urdf_path: str = None,
+    gpu: int = 0,
 ):
 
     urdf_assets_meta = json.load(open('data/urdf/urdf_assets_meta_extended.json'))
-    # Extract the robot name from the input file
-    robot_name = os.path.basename(args.input_file).split('.')[0]
+    if robot_name is None:
+        raise ValueError("robot_name must be resolved before isaac_main")
     
     # Retrieve robot URDF path based on the extracted robot name
     robot_urdf_path = urdf_assets_meta['urdf_path'][robot_name]
     
-    dataset_name = object_name.split('+')[0]
-    object_name = object_name.split('+')[1]
+    dataset_name, object_name = object_name.split('+', 1)
     
     # Load the object URDF file
-    if dataset_name.lower() == 'contactdb':
+    if object_urdf_path is not None:
+        object_urdf_path = os.path.abspath(object_urdf_path)
+        if not os.path.isfile(object_urdf_path):
+            raise FileNotFoundError(object_urdf_path)
+    elif dataset_name.lower() == 'contactdb':
         object_urdf_path = os.path.join(OBJ_DIR, f'contactdb/{object_name}/{object_name}.urdf')
 
     elif dataset_name.lower() == 'ycb':
@@ -111,7 +117,7 @@ def isaac_main(
         robot_name=robot_name, 
         joint_orders=joint_orders, 
         batch_size=batch_size,
-        gpu=0,  # Hardcoded
+        gpu=gpu,
         use_gui=use_gui
     )
     simulator.set_asset(
@@ -150,35 +156,66 @@ def isaac_main(
             result_str += f" | Diversity Std: {diversity_std:.4f}"
         cprint(result_str, 'green')
 
-    return successful_grasps
+    # Return the per-input mask as well as the original upstream success payload.
+    # The mask lets a manifest runner evaluate paired methods in one Isaac batch
+    # without parsing human-readable stdout or changing the simulator semantics.
+    return successful_grasps, success.detach().to(device='cpu', dtype=torch.bool)
 
-def process_pt_file(pt_file_path: str, object_name: str, use_gui: bool, evaluate_diversity: bool):
+def process_pt_file(
+    pt_file_path: str,
+    object_name: str,
+    use_gui: bool,
+    evaluate_diversity: bool,
+    robot_name: str = None,
+    object_urdf_path: str = None,
+    gpu: int = 0,
+):
     # Load the .pt file
     grasps_data = torch.load(pt_file_path, map_location='cpu')
+
+    # Preserve the upstream filename convention while keeping isaac_main free
+    # of CLI-global state for programmatic and sharded evaluation.
+    if robot_name is None:
+        robot_name = os.path.basename(pt_file_path).split('.')[0]
 
     # Filter grasps based on object_name
     filtered_grasps = [grasp for grasp in grasps_data if grasp['object_name'] == object_name]
     
     if not filtered_grasps:
         print(f"No grasps matching the object name '{object_name}' found in {pt_file_path}.")
-        return
+        raise ValueError(
+            f"No grasps matching the object name '{object_name}' found in {pt_file_path}."
+        )
 
     q_batch = torch.stack([grasp['q'] for grasp in filtered_grasps], dim=0)
     batch_size = q_batch.shape[0]
 
-    successful_grasps = isaac_main(
+    successful_grasps, success_mask = isaac_main(
         object_name=object_name,
         batch_size=batch_size,
         q_batch=q_batch,
         grasps_data=filtered_grasps,
         use_gui=use_gui,
-        evaluate_diversity=evaluate_diversity
+        evaluate_diversity=evaluate_diversity,
+        robot_name=robot_name,
+        object_urdf_path=object_urdf_path,
+        gpu=gpu,
     )
 
     # Output results after processing
     success_count = len(successful_grasps)
     success_rate = success_count / batch_size if batch_size > 0 else 0
     print(f"Processed {pt_file_path}: Found {success_count} successful grasps (Success Rate: {success_rate:.2f})")
+    return {
+        'input_file': os.path.abspath(pt_file_path),
+        'object_name': object_name,
+        'robot_name': robot_name,
+        'object_urdf': os.path.abspath(object_urdf_path) if object_urdf_path else None,
+        'batch_size': batch_size,
+        'success_count': success_count,
+        'success_rate': success_rate,
+        'success_mask': success_mask.tolist(),
+    }
 
 if __name__ == '__main__':
     warnings.simplefilter(action='ignore', category=FutureWarning)
@@ -187,7 +224,24 @@ if __name__ == '__main__':
     parser.add_argument('--object_name', type=str, required=True, help='Object name in the format <dataset>+<object>. e.g., contactdb+banana')
     parser.add_argument('--use_gui', action='store_true')
     parser.add_argument('--eval_diversity', action='store_true', help='Whether to evaluate diversity')
+    parser.add_argument('--robot_name', choices=['allegro', 'barrett', 'robotiq_3finger', 'shadowhand'])
+    parser.add_argument('--object_urdf', help='Explicit object URDF; preserves the CEDex simulator and success rule.')
+    parser.add_argument('--gpu', type=int, default=0)
+    parser.add_argument('--result_file', help='Optional path for a machine-readable JSON summary.')
     args = parser.parse_args()
 
     print(f'Evaluating {args.object_name} from {args.input_file}...')
-    process_pt_file(args.input_file, args.object_name, args.use_gui, args.eval_diversity)
+    summary = process_pt_file(
+        args.input_file,
+        args.object_name,
+        args.use_gui,
+        args.eval_diversity,
+        robot_name=args.robot_name,
+        object_urdf_path=args.object_urdf,
+        gpu=args.gpu,
+    )
+    if args.result_file:
+        result_file = os.path.abspath(args.result_file)
+        os.makedirs(os.path.dirname(result_file), exist_ok=True)
+        with open(result_file, 'w') as f:
+            json.dump(summary, f, indent=2, sort_keys=True)
