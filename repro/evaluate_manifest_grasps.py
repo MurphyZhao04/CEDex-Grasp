@@ -19,6 +19,7 @@ import torch
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
+ROBOT_Q_DIMS = {"allegro": 25, "shadowhand": 33}
 
 
 def sha256_file(path: Path) -> str:
@@ -38,7 +39,7 @@ def parse_method(value: str) -> Tuple[str, Path]:
     return name, Path(path).resolve()
 
 
-def load_locked(path: Path) -> Dict[str, dict]:
+def load_locked(path: Path, robot_name: str) -> Dict[str, dict]:
     grasps = torch.load(path, map_location="cpu", weights_only=False)
     if not isinstance(grasps, list):
         raise ValueError(f"{path} is not a list")
@@ -50,8 +51,17 @@ def load_locked(path: Path) -> Dict[str, dict]:
         if key in by_key:
             raise ValueError(f"duplicate locked grasp for {key} in {path}")
         q = torch.as_tensor(grasp.get("q"))
-        if q.shape != (25,) or not torch.isfinite(q).all():
-            raise ValueError(f"invalid 25D q for {key} in {path}")
+        expected_dim = ROBOT_Q_DIMS[robot_name]
+        if q.shape != (expected_dim,) or not torch.isfinite(q).all():
+            raise ValueError(
+                f"invalid {expected_dim}D {robot_name} q for {key} in {path}"
+            )
+        grasp_robot = grasp.get("robot_name")
+        if grasp_robot is not None and grasp_robot != robot_name:
+            raise ValueError(
+                f"grasp robot {grasp_robot!r} != evaluator robot {robot_name!r} "
+                f"for {key} in {path}"
+            )
         by_key[key] = grasp
     return by_key
 
@@ -62,6 +72,9 @@ def main() -> None:
     parser.add_argument("--asset_root", required=True)
     parser.add_argument("--method", action="append", type=parse_method, required=True)
     parser.add_argument("--output_dir", required=True)
+    parser.add_argument(
+        "--robot_name", choices=sorted(ROBOT_Q_DIMS), default="allegro"
+    )
     parser.add_argument("--shard_index", default=0, type=int)
     parser.add_argument("--num_shards", default=1, type=int)
     parser.add_argument("--gpu", default=0, type=int)
@@ -93,7 +106,7 @@ def main() -> None:
     for name, path in args.method:
         if not path.is_file():
             raise FileNotFoundError(path)
-        locked_by_method[name] = load_locked(path)
+        locked_by_method[name] = load_locked(path, args.robot_name)
         method_files[name] = {"path": str(path), "sha256": sha256_file(path)}
 
     processed = 0
@@ -156,7 +169,7 @@ def main() -> None:
                 "--object_name",
                 item["result_object_name"],
                 "--robot_name",
-                "allegro",
+                args.robot_name,
                 "--object_urdf",
                 str(urdf_path),
                 "--gpu",
@@ -204,6 +217,7 @@ def main() -> None:
             "input_sha256": sha256_file(input_path) if paired_grasps else None,
             "object_urdf": str(urdf_path),
             "object_urdf_sha256": sha256_file(urdf_path),
+            "robot_name": args.robot_name,
             "status": status,
             "returncode": returncode,
             "error": error,
@@ -234,6 +248,7 @@ def main() -> None:
         "manifest_path": str(manifest_path),
         "manifest_sha256": sha256_file(manifest_path),
         "method_files": method_files,
+        "robot_name": args.robot_name,
         "shard_index": args.shard_index,
         "num_shards": args.num_shards,
         "processed": processed,

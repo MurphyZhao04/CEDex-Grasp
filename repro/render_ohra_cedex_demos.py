@@ -1,9 +1,11 @@
-"""Render real OHRA source/decoder/CEDex-optimized static-grasp triptychs.
+"""Render independently certified OHRA source/decoder/optimized triptychs.
 
 This script consumes the frozen shared-cohort artifacts.  It recovers the
-source action directly from OHRA's fast-cache global index, renders the exact
-decoder output stored in the bundle, converts the locked CEDex Allegro result
-back to OHRA's canonical frame, and uses the exact frozen object mesh.
+source action directly from OHRA's fast-cache global index and verifies it in
+the same CEDex static protocol as the target.  A raw source PASS is rendered as
+is; otherwise the locked, simulator-free CEDex-refined source is rendered only
+if that source also passes.  The other panels remain the exact decoder output
+and locked CEDex Allegro result on the exact frozen object mesh.
 
 Demo selection is qualitative only and never feeds back into optimization or
 the quantitative success-rate denominator.
@@ -54,6 +56,45 @@ ALLEGRO_CANONICAL_ORDER = (
     11,
     12,
 )
+SHADOW_CANONICAL_ORDER = (
+    20,
+    21,
+    -22,
+    23,
+    24,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    -11,
+    12,
+    13,
+    14,
+    15,
+    -16,
+    17,
+    18,
+    19,
+)
+SHADOW_PALM_ORIGIN = (0.01, 0.0, 0.247)
+SHADOW_EVALUATOR_ROOT_Z_RAD = 1.57079
+
+
+def shadow_evaluator_root_rotation(reference: torch.Tensor) -> torch.Tensor:
+    angle = reference.new_tensor(SHADOW_EVALUATOR_ROOT_Z_RAD)
+    cosine, sine = torch.cos(angle), torch.sin(angle)
+    zero, one = torch.zeros_like(angle), torch.ones_like(angle)
+    return torch.stack(
+        (
+            torch.stack((cosine, -sine, zero)),
+            torch.stack((sine, cosine, zero)),
+            torch.stack((zero, zero, one)),
+        )
+    )
 PANEL_COLORS = {
     "source": (0.03, 0.29, 0.95, 1.0),
     "decoder": (0.95, 0.39, 0.06, 1.0),
@@ -208,6 +249,41 @@ def cedex_allegro_to_canonical(q: torch.Tensor) -> torch.Tensor:
     return result
 
 
+def canonical_shadow_to_cedex(action: torch.Tensor) -> torch.Tensor:
+    action = torch.as_tensor(action, dtype=torch.float32)
+    if action.shape != (31,):
+        raise ValueError(f"expected canonical Shadow action [31], got {tuple(action.shape)}")
+    canonical_rotation = rot6d_to_matrix(action[3:9])
+    result = torch.zeros(33, dtype=action.dtype)
+    result[:3] = action[:3] + canonical_rotation @ action.new_tensor(
+        [-value for value in SHADOW_PALM_ORIGIN]
+    )
+    root_rotation = shadow_evaluator_root_rotation(action)
+    result[3:9] = matrix_to_rot6d(canonical_rotation @ root_rotation)
+    for canonical_index, signed_original_index in enumerate(SHADOW_CANONICAL_ORDER):
+        original_index = abs(signed_original_index) - 1
+        sign = 1.0 if signed_original_index > 0 else -1.0
+        result[9 + original_index] = sign * action[9 + canonical_index]
+    return result
+
+
+def cedex_shadow_to_canonical(q: torch.Tensor) -> torch.Tensor:
+    q = torch.as_tensor(q, dtype=torch.float32)
+    if q.shape != (33,):
+        raise ValueError(f"expected CEDex Shadow q [33], got {tuple(q.shape)}")
+    evaluator_rotation = rot6d_to_matrix(q[3:9])
+    root_rotation = shadow_evaluator_root_rotation(q)
+    canonical_rotation = evaluator_rotation @ root_rotation.T
+    result = torch.zeros(31, dtype=q.dtype)
+    result[:3] = q[:3] + canonical_rotation @ q.new_tensor(SHADOW_PALM_ORIGIN)
+    result[3:9] = matrix_to_rot6d(canonical_rotation)
+    for canonical_index, signed_original_index in enumerate(SHADOW_CANONICAL_ORDER):
+        original_index = abs(signed_original_index) - 1
+        sign = 1.0 if signed_original_index > 0 else -1.0
+        result[9 + canonical_index] = sign * q[9 + original_index]
+    return result
+
+
 def rotation_delta_deg(left: torch.Tensor, right: torch.Tensor) -> float:
     left_matrix = rot6d_to_matrix(left[3:9])
     right_matrix = rot6d_to_matrix(right[3:9])
@@ -307,8 +383,16 @@ def make_triptych(
                 panel_height,
             ),
             "1. Source grasp",
-            f"{record['source_robot_short']} | dataset index {record['source_index']}",
+            (
+                f"{record['source_robot_short']} | "
+                + (
+                    "CEDex-refined, independently certified"
+                    if record["source_refined"]
+                    else "raw OHRA, independently certified"
+                )
+            ),
             ACCENT_COLORS["source"],
+            success=record["displayed_source_success"],
         ),
         annotate_panel(
             renderer.render_panel(
@@ -352,6 +436,7 @@ def make_triptych(
     title = f"Demo {record['demo_index']:02d} · {record['pretty_object_name']} · {record['object_key']}"
     subtitle = (
         f"{record['source_robot_short']} → Allegro   |   "
+        f"source={'CEDex-refined' if record['source_refined'] else 'raw'} PASS   |   "
         f"decoder→optimized: Δt={1000.0 * record['translation_delta_m']:.1f} mm, "
         f"ΔR={record['rotation_delta_deg']:.1f}°, joint MAE={record['active_joint_mae_rad']:.3f} rad"
     )
@@ -360,7 +445,10 @@ def make_triptych(
     for column, panel in enumerate(panels):
         x = margin + column * (panel_width + gap)
         output.paste(panel, (x, title_height))
-    footer = f"action: {record['ohra_action_id']}  |  exact frozen mesh  |  simulator never used for candidate selection"
+    footer = (
+        f"action: {record['ohra_action_id']}  |  exact frozen mesh  |  "
+        "source and target independently pass the locked CEDex static test"
+    )
     draw.text((margin, height - 28), footer, fill=(87, 97, 113), font=load_font(14))
     return output
 
@@ -393,9 +481,13 @@ def build_overview(images: list[Image.Image], records: list[dict[str, Any]]) -> 
         font=load_font(31, bold=True),
     )
     rescued = sum(not row["raw_ohra_success"] and row["optimized_success"] for row in records)
+    source_refined = sum(row["source_refined"] for row in records)
     draw.text(
         (margin, 62),
-        f"Blue: source · Orange: decoder · Green: optimized · {rescued} shown decoder failures are rescued by refinement",
+        (
+            "Blue: certified source · Orange: decoder · Green: target optimization · "
+            f"{rescued} target failures rescued · {source_refined} sources required refinement"
+        ),
         fill=(68, 80, 98),
         font=load_font(18),
     )
@@ -416,6 +508,9 @@ def get_parser() -> argparse.ArgumentParser:
     parser.add_argument("--raw_grasps", required=True)
     parser.add_argument("--optimized_grasps", required=True)
     parser.add_argument("--evaluation_summary", required=True)
+    parser.add_argument("--source_raw_grasps", required=True)
+    parser.add_argument("--source_display_grasps", required=True)
+    parser.add_argument("--source_evaluation_summary", required=True)
     parser.add_argument("--object_key", action="append", required=True)
     parser.add_argument("--output_dir", required=True)
     parser.add_argument("--panel_width", type=int, default=500)
@@ -437,6 +532,9 @@ def main() -> None:
     raw_path = Path(args.raw_grasps).resolve()
     optimized_path = Path(args.optimized_grasps).resolve()
     summary_path = Path(args.evaluation_summary).resolve()
+    source_raw_path = Path(args.source_raw_grasps).resolve()
+    source_display_path = Path(args.source_display_grasps).resolve()
+    source_summary_path = Path(args.source_evaluation_summary).resolve()
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     renderer = import_ohra_renderer(ohra_root)
@@ -454,8 +552,28 @@ def main() -> None:
         item["object_key"]: item for item in load_pt_list(optimized_path)
     }
     summary = load_json(summary_path)
+    if not summary.get("claim_ready"):
+        raise ValueError("target evaluation summary is not claim-ready")
     success_by_key = {
         item["object_key"]: item["success"] for item in summary["per_object"]
+    }
+    source_raw_by_key = {
+        item["object_key"]: item for item in load_pt_list(source_raw_path)
+    }
+    source_display_by_key = {
+        item["object_key"]: item for item in load_pt_list(source_display_path)
+    }
+    source_summary = load_json(source_summary_path)
+    if not source_summary.get("claim_ready"):
+        raise ValueError("source evaluation summary is not claim-ready")
+    source_method_order = source_summary.get("paired", {}).get("method_order")
+    if source_method_order != ["display_source", "raw_source"]:
+        raise ValueError(
+            "source evaluation must lock display_source to evaluator slot zero"
+        )
+    source_success_by_key = {
+        item["object_key"]: item["success"]
+        for item in source_summary["per_object"]
     }
 
     hand_cache = {}
@@ -474,6 +592,10 @@ def main() -> None:
             raise ValueError(f"source object mismatch for {object_key}")
         if source_robot != decoder_record["source_robot_name"]:
             raise ValueError(f"source robot mismatch for {object_key}")
+        if source_robot != "shadow_hand_right":
+            raise ValueError(
+                f"source robot lacks the required CEDex certification path: {source_robot}"
+            )
         if decoder_record["target_robot_name"] != "allegro_hand_right":
             raise ValueError(f"target robot is not Allegro for {object_key}")
 
@@ -490,6 +612,44 @@ def main() -> None:
         )
         optimized_q = cedex_allegro_to_canonical(optimized_cedex_q)
         success = success_by_key[object_key]
+        if not bool(success["ohra"]):
+            raise ValueError(f"target optimized grasp is not PASS for {object_key}")
+
+        source_raw_cedex_q = torch.as_tensor(
+            source_raw_by_key[object_key]["q"], dtype=torch.float32
+        )
+        mapped_source_q = canonical_shadow_to_cedex(source_q)
+        source_mapping_error = float(
+            (mapped_source_q - source_raw_cedex_q).abs().max()
+        )
+        if source_mapping_error > 2e-6:
+            raise ValueError(
+                f"raw source mapping mismatch for {object_key}: {source_mapping_error}"
+            )
+        source_success = source_success_by_key[object_key]
+        source_raw_success = bool(source_success["raw_source"])
+        source_display_success = bool(source_success["display_source"])
+        if object_key not in source_display_by_key:
+            raise ValueError(f"display source q is missing for {object_key}")
+        source_display_record = source_display_by_key[object_key]
+        source_display_cedex_q = torch.as_tensor(
+            source_display_record["q"], dtype=torch.float32
+        )
+        if not source_display_success:
+            raise ValueError(f"displayed source is not PASS for {object_key}")
+        source_refined = bool(source_display_record.get("source_refined"))
+        if not source_refined:
+            if not torch.equal(source_display_cedex_q, source_raw_cedex_q):
+                raise ValueError(
+                    f"unrefined source was altered in display file for {object_key}"
+                )
+            displayed_source_q = cedex_shadow_to_canonical(source_display_cedex_q)
+            displayed_source_energy = None
+        else:
+            displayed_source_q = cedex_shadow_to_canonical(source_display_cedex_q)
+            displayed_source_energy = float(
+                source_display_record["analytic_energy"]
+            )
 
         mesh_path = Path(item["mesh_path"]).resolve()
         if sha256_file(mesh_path) != item["mesh_sha256"]:
@@ -499,7 +659,7 @@ def main() -> None:
             object_cache[object_key] = renderer.clean_mesh(loaded, max_faces=80000)
         object_mesh = object_cache[object_key].copy()
         source_mesh = renderer.hand_mesh(
-            source_robot, source_q, hand_cache, max_faces=50000
+            source_robot, displayed_source_q, hand_cache, max_faces=50000
         )
         decoder_mesh = renderer.hand_mesh(
             "allegro_hand_right", decoder_q, hand_cache, max_faces=50000
@@ -521,6 +681,15 @@ def main() -> None:
             "source_robot_short": ROBOT_SHORT.get(source_robot, source_robot),
             "target_robot_name": "allegro_hand_right",
             "source_q_sha256": tensor_sha256(source_q),
+            "source_raw_cedex_q_sha256": tensor_sha256(source_raw_cedex_q),
+            "source_display_cedex_q_sha256": tensor_sha256(source_display_cedex_q),
+            "displayed_source_q_sha256": tensor_sha256(displayed_source_q),
+            "source_raw_success": source_raw_success,
+            "source_display_success": source_display_success,
+            "displayed_source_success": source_display_success,
+            "source_refined": source_refined,
+            "displayed_source_analytic_energy": displayed_source_energy,
+            "raw_source_mapping_max_abs_error": source_mapping_error,
             "decoder_q_sha256": tensor_sha256(decoder_q),
             "optimized_cedex_q_sha256": tensor_sha256(optimized_cedex_q),
             "optimized_canonical_q_sha256": tensor_sha256(optimized_q),
@@ -535,7 +704,14 @@ def main() -> None:
             "rotation_delta_deg": rotation_delta_deg(decoder_q, optimized_q),
             "active_joint_mae_rad": active_joint_mae(decoder_q, optimized_q),
             "qualitative_selection_only": True,
-            "simulator_used_for_candidate_selection": False,
+            "simulator_used_for_optimizer_or_energy_ranking": False,
+            "source_display_rule": (
+                "display raw source if it passes; otherwise display the locked "
+                "CEDex-refined source if it passes"
+            ),
+            "source_display_rule_uses_static_eval_label": True,
+            "source_evaluation_method_order": source_method_order,
+            "display_source_evaluator_slot": 0,
         }
         image = make_triptych(
             renderer,
@@ -559,6 +735,8 @@ def main() -> None:
             f"index={demo_index}",
             f"key={object_key}",
             f"source={source_robot}",
+            f"source_refined={int(record['source_refined'])}",
+            f"source_pass={int(record['displayed_source_success'])}",
             f"raw={int(record['raw_ohra_success'])}",
             f"optimized={int(record['optimized_success'])}",
             f"output={image_path}",
@@ -568,12 +746,16 @@ def main() -> None:
     overview_path = output_dir / f"overview_{len(images)}_demos.png"
     overview.save(overview_path, optimize=True)
     metadata = {
-        "schema_version": 1,
+        "schema_version": 2,
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "description": "True-mesh OHRA source / decoder / CEDex optimization demos",
+        "description": (
+            "True-mesh, independently certified OHRA source / decoder / "
+            "CEDex target-optimization demos"
+        ),
         "selection_note": (
-            "Explicit qualitative examples; selection never changes quantitative metrics "
-            "or candidate locking."
+            "Explicit qualitative examples. The source display follows the requested "
+            "raw-PASS-else-refined-PASS rule, but this display-only rule never changes "
+            "the quantitative 42-object metrics or any optimizer candidate ranking."
         ),
         "object_keys": args.object_key,
         "demo_count": len(demo_records),
@@ -581,6 +763,11 @@ def main() -> None:
             not row["raw_ohra_success"] and row["optimized_success"]
             for row in demo_records
         ),
+        "source_pass_count": sum(row["displayed_source_success"] for row in demo_records),
+        "source_refined_count": sum(row["source_refined"] for row in demo_records),
+        "source_display_rule_uses_static_eval_label": True,
+        "source_evaluation_method_order": source_method_order,
+        "display_source_evaluator_slot": 0,
         "input_artifacts": {
             "manifest": {"path": str(manifest_path), "sha256": sha256_file(manifest_path)},
             "bundle": {"path": str(bundle_path), "sha256": sha256_file(bundle_path)},
@@ -592,6 +779,18 @@ def main() -> None:
             "evaluation_summary": {
                 "path": str(summary_path),
                 "sha256": sha256_file(summary_path),
+            },
+            "source_raw_grasps": {
+                "path": str(source_raw_path),
+                "sha256": sha256_file(source_raw_path),
+            },
+            "source_display_grasps": {
+                "path": str(source_display_path),
+                "sha256": sha256_file(source_display_path),
+            },
+            "source_evaluation_summary": {
+                "path": str(source_summary_path),
+                "sha256": sha256_file(source_summary_path),
             },
             "fast_cache_manifest": {
                 "path": str(fast_dir / "manifest.json"),
@@ -612,17 +811,20 @@ def main() -> None:
         f"![Overview]({overview_path.name})",
         "",
         (
-            "Each image shows the true source grasp, the frozen OHRA decoder output, "
-            "and the locked CEDex-refined Allegro grasp on the exact same object mesh."
+            "Each image shows a source grasp that independently passes the same "
+            "CEDex static test, the frozen OHRA decoder output, and the locked "
+            "CEDex-refined Allegro grasp on the exact same object mesh."
         ),
         "",
-        "| # | Object | Retarget | Decoder | Optimized | Image |",
-        "|---:|---|---|---:|---:|---|",
+        "| # | Object | Retarget | Source | Decoder | Target optimized | Image |",
+        "|---:|---|---|---:|---:|---:|---|",
     ]
     for row in demo_records:
         lines.append(
             f"| {row['demo_index']} | {row['pretty_object_name']} (`{row['object_key']}`) | "
-            f"{row['source_robot_short']} → Allegro | {success_text(row['raw_ohra_success'])} | "
+            f"{row['source_robot_short']} → Allegro | "
+            f"PASS ({'CEDex-refined' if row['source_refined'] else 'raw'}) | "
+            f"{success_text(row['raw_ohra_success'])} | "
             f"{success_text(row['optimized_success'])} | [PNG]({row['image']}) |"
         )
     lines.extend(
@@ -630,7 +832,8 @@ def main() -> None:
             "",
             (
                 "These are qualitative selections only. The quantitative 42-object "
-                "denominator and locked candidates are unchanged."
+                "denominator and locked candidates are unchanged. The displayed source "
+                "is always evaluated in the explicitly locked first evaluator slot."
             ),
         ]
     )
@@ -638,6 +841,8 @@ def main() -> None:
     print(
         "OHRA_CEDEX_DEMOS_OK",
         f"demos={len(demo_records)}",
+        f"source_pass={metadata['source_pass_count']}",
+        f"source_refined={metadata['source_refined_count']}",
         f"rescued={metadata['rescued_count']}",
         f"overview={overview_path}",
         f"manifest={manifest_output}",

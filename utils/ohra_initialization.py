@@ -1,11 +1,10 @@
-"""Convert trusted OHRA canonical actions into CEDex Allegro configurations.
+"""Convert trusted OHRA canonical actions into CEDex configurations.
 
-OHRA stores a grasp as ``[xyz, rot6d, 22 canonical joints]``.  CEDex uses
-``[base_xyz, rot6d, 16 Allegro joints]``.  The two projects share the same
-column-based 6D rotation convention, but OHRA's canonical palm is translated
-by -95 mm along the original Allegro base z axis.  This module performs that
-frame compensation and drops only the canonical joints that are inactive for
-Allegro according to OHRA's own extended metadata.
+OHRA stores every grasp as ``[xyz, rot6d, 22 canonical joints]``.  CEDex uses
+the original robot joint order after ``[base_xyz, rot6d]``.  Both projects use
+the same column-based 6D rotation convention, but OHRA places the base at a
+robot-specific canonical palm frame.  The converters below invert that palm
+transform and restore the original joint order from OHRA's signed metadata.
 """
 
 from pathlib import Path
@@ -18,7 +17,9 @@ from utils.rotation import matrix_to_rot6d, rot6d_to_matrix
 
 OHRA_ACTION_DIM = 31
 CEDEX_ALLEGRO_DIM = 25
+CEDEX_SHADOW_DIM = 33
 OHRA_ALLEGRO_NAME = "allegro_hand_right"
+OHRA_SHADOW_NAME = "shadow_hand_right"
 
 # OHRA assets/meta_infos/extended/allegro_hand_right.json.  Values are
 # one-based original joint indices; zero denotes an inactive canonical joint.
@@ -50,12 +51,75 @@ ALLEGRO_CANONICAL_ORDER: Tuple[int, ...] = (
 # T_original_to_canonical has this translation and identity rotation in OHRA.
 ALLEGRO_PALM_ORIGIN = (0.0, 0.0, -0.095)
 
+# OHRA assets/meta_infos/extended/shadow_hand_right.json.  Shadow has 24
+# original revolute joints.  WRJ2/WRJ1 (indices 1 and 2) were folded into the
+# canonical base transform by OHRA's dataset conversion, so the recovered
+# CEDex configuration keeps those two joints at zero and restores all 22
+# finger joints below.  Negative values encode a sign flip.
+SHADOW_CANONICAL_ORDER: Tuple[int, ...] = (
+    20,
+    21,
+    -22,
+    23,
+    24,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    -11,
+    12,
+    13,
+    14,
+    15,
+    -16,
+    17,
+    18,
+    19,
+)
+
+# T_original_to_canonical in OHRA.  Its rotation is identity.
+SHADOW_PALM_ORIGIN = (0.01, 0.0, 0.247)
+
+# OHRA's original Shadow URDF has a fixed world->forearm rotation that is
+# absent from CEDex's extended evaluation URDF.  CEDex q must absorb it into
+# the free base rotation so both physical models have the same world pose.
+SHADOW_EVALUATOR_ROOT_Z_RAD = 1.57079
+
+
+def _shadow_evaluator_root_rotation(reference: torch.Tensor) -> torch.Tensor:
+    angle = reference.new_tensor(SHADOW_EVALUATOR_ROOT_Z_RAD)
+    cosine, sine = torch.cos(angle), torch.sin(angle)
+    zero, one = torch.zeros_like(angle), torch.ones_like(angle)
+    return torch.stack(
+        (
+            torch.stack((cosine, -sine, zero)),
+            torch.stack((sine, cosine, zero)),
+            torch.stack((zero, zero, one)),
+        )
+    )
+
 
 def active_canonical_joint_mask(device: torch.device = torch.device("cpu")) -> torch.Tensor:
     """Return the 22D boolean mask of canonical joints used by Allegro."""
 
     return torch.tensor(
         [index != 0 for index in ALLEGRO_CANONICAL_ORDER],
+        dtype=torch.bool,
+        device=device,
+    )
+
+
+def shadow_active_canonical_joint_mask(
+    device: torch.device = torch.device("cpu"),
+) -> torch.Tensor:
+    """Return the 22D boolean mask used by Shadow Hand (all slots active)."""
+
+    return torch.tensor(
+        [index != 0 for index in SHADOW_CANONICAL_ORDER],
         dtype=torch.bool,
         device=device,
     )
@@ -76,30 +140,30 @@ def _as_batched(value: torch.Tensor, expected_dim: int, name: str) -> Tuple[torc
     return tensor, squeezed
 
 
-def canonical_allegro_to_cedex(action: torch.Tensor) -> torch.Tensor:
-    """Map OHRA 31D canonical Allegro action(s) to CEDex 25D q.
-
-    If ``T_c = T_o @ T_palm`` then ``T_o = T_c @ inv(T_palm)``.  Because the
-    palm rotation is identity, the original base translation is
-    ``t_o = t_c + R_c @ [0, 0, 0.095]``.
-    """
-
-    action_batch, squeezed = _as_batched(action, OHRA_ACTION_DIM, "OHRA action")
+def _canonical_to_cedex(
+    action: torch.Tensor,
+    *,
+    cedex_dim: int,
+    canonical_order: Tuple[int, ...],
+    palm_origin: Tuple[float, float, float],
+    name: str,
+) -> torch.Tensor:
+    action_batch, squeezed = _as_batched(action, OHRA_ACTION_DIM, name)
     rotation = rot6d_to_matrix(action_batch[:, 3:9])
 
     inverse_palm_translation = action_batch.new_tensor(
-        [-value for value in ALLEGRO_PALM_ORIGIN]
+        [-value for value in palm_origin]
     )
     base_translation = action_batch[:, :3] + torch.matmul(
         rotation, inverse_palm_translation
     )
 
-    result = action_batch.new_zeros((action_batch.shape[0], CEDEX_ALLEGRO_DIM))
+    result = action_batch.new_zeros((action_batch.shape[0], cedex_dim))
     result[:, :3] = base_translation
     result[:, 3:9] = matrix_to_rot6d(rotation)
 
     canonical_joints = action_batch[:, 9:]
-    for canonical_index, signed_original_index in enumerate(ALLEGRO_CANONICAL_ORDER):
+    for canonical_index, signed_original_index in enumerate(canonical_order):
         if signed_original_index == 0:
             continue
         original_index = abs(signed_original_index) - 1
@@ -109,23 +173,24 @@ def canonical_allegro_to_cedex(action: torch.Tensor) -> torch.Tensor:
     return result[0] if squeezed else result
 
 
-def cedex_allegro_to_canonical(q: torch.Tensor) -> torch.Tensor:
-    """Inverse the active part of :func:`canonical_allegro_to_cedex`.
-
-    Inactive canonical joint slots are returned as zero because they have no
-    Allegro counterpart and therefore cannot be reconstructed.
-    """
-
-    q_batch, squeezed = _as_batched(q, CEDEX_ALLEGRO_DIM, "CEDex Allegro q")
+def _cedex_to_canonical(
+    q: torch.Tensor,
+    *,
+    cedex_dim: int,
+    canonical_order: Tuple[int, ...],
+    palm_origin: Tuple[float, float, float],
+    name: str,
+) -> torch.Tensor:
+    q_batch, squeezed = _as_batched(q, cedex_dim, name)
     rotation = rot6d_to_matrix(q_batch[:, 3:9])
-    palm_translation = q_batch.new_tensor(ALLEGRO_PALM_ORIGIN)
+    palm_translation = q_batch.new_tensor(palm_origin)
 
     result = q_batch.new_zeros((q_batch.shape[0], OHRA_ACTION_DIM))
     result[:, :3] = q_batch[:, :3] + torch.matmul(rotation, palm_translation)
     result[:, 3:9] = matrix_to_rot6d(rotation)
 
     original_joints = q_batch[:, 9:]
-    for canonical_index, signed_original_index in enumerate(ALLEGRO_CANONICAL_ORDER):
+    for canonical_index, signed_original_index in enumerate(canonical_order):
         if signed_original_index == 0:
             continue
         original_index = abs(signed_original_index) - 1
@@ -135,8 +200,92 @@ def cedex_allegro_to_canonical(q: torch.Tensor) -> torch.Tensor:
     return result[0] if squeezed else result
 
 
+def canonical_allegro_to_cedex(action: torch.Tensor) -> torch.Tensor:
+    """Map OHRA 31D canonical Allegro action(s) to CEDex 25D q."""
+
+    return _canonical_to_cedex(
+        action,
+        cedex_dim=CEDEX_ALLEGRO_DIM,
+        canonical_order=ALLEGRO_CANONICAL_ORDER,
+        palm_origin=ALLEGRO_PALM_ORIGIN,
+        name="OHRA Allegro action",
+    )
+
+
+def cedex_allegro_to_canonical(q: torch.Tensor) -> torch.Tensor:
+    """Inverse the active part of :func:`canonical_allegro_to_cedex`."""
+
+    return _cedex_to_canonical(
+        q,
+        cedex_dim=CEDEX_ALLEGRO_DIM,
+        canonical_order=ALLEGRO_CANONICAL_ORDER,
+        palm_origin=ALLEGRO_PALM_ORIGIN,
+        name="CEDex Allegro q",
+    )
+
+
+def canonical_shadow_to_cedex(action: torch.Tensor) -> torch.Tensor:
+    """Map OHRA 31D canonical Shadow Hand action(s) to CEDex 33D q.
+
+    OHRA folds WRJ2/WRJ1 into the canonical base pose.  The returned CEDex q
+    therefore has zero wrist joints while preserving the world pose of the
+    palm and all 22 signed finger joints.
+    """
+
+    action_batch, squeezed = _as_batched(
+        action, OHRA_ACTION_DIM, "OHRA Shadow action"
+    )
+    canonical_rotation = rot6d_to_matrix(action_batch[:, 3:9])
+    inverse_palm_translation = action_batch.new_tensor(
+        [-value for value in SHADOW_PALM_ORIGIN]
+    )
+    adjusted_translation = action_batch[:, :3] + torch.matmul(
+        canonical_rotation, inverse_palm_translation
+    )
+
+    root_rotation = _shadow_evaluator_root_rotation(action_batch)
+    evaluator_rotation = torch.matmul(canonical_rotation, root_rotation)
+
+    result = action_batch.new_zeros((action_batch.shape[0], CEDEX_SHADOW_DIM))
+    result[:, :3] = adjusted_translation
+    result[:, 3:9] = matrix_to_rot6d(evaluator_rotation)
+    for canonical_index, signed_original_index in enumerate(SHADOW_CANONICAL_ORDER):
+        original_index = abs(signed_original_index) - 1
+        sign = 1.0 if signed_original_index > 0 else -1.0
+        result[:, 9 + original_index] = (
+            sign * action_batch[:, 9 + canonical_index]
+        )
+    return result[0] if squeezed else result
+
+
+def cedex_shadow_to_canonical(q: torch.Tensor) -> torch.Tensor:
+    """Map CEDex 33D Shadow Hand q back to OHRA's canonical 31D frame."""
+
+    q_batch, squeezed = _as_batched(q, CEDEX_SHADOW_DIM, "CEDex Shadow q")
+    evaluator_rotation = rot6d_to_matrix(q_batch[:, 3:9])
+    root_rotation = _shadow_evaluator_root_rotation(q_batch)
+    canonical_rotation = torch.matmul(
+        evaluator_rotation, root_rotation.transpose(-1, -2)
+    )
+
+    result = q_batch.new_zeros((q_batch.shape[0], OHRA_ACTION_DIM))
+    result[:, :3] = q_batch[:, :3] + torch.matmul(
+        canonical_rotation, q_batch.new_tensor(SHADOW_PALM_ORIGIN)
+    )
+    result[:, 3:9] = matrix_to_rot6d(canonical_rotation)
+    for canonical_index, signed_original_index in enumerate(SHADOW_CANONICAL_ORDER):
+        original_index = abs(signed_original_index) - 1
+        sign = 1.0 if signed_original_index > 0 else -1.0
+        result[:, 9 + canonical_index] = (
+            sign * q_batch[:, 9 + original_index]
+        )
+    return result[0] if squeezed else result
+
+
 def expand_initial_particles(
-    initial_q: torch.Tensor, num_particles: int
+    initial_q: torch.Tensor,
+    num_particles: int,
+    expected_dim: int = CEDEX_ALLEGRO_DIM,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Deterministically tile one or more decoder seeds to CEDex particles.
 
@@ -146,7 +295,7 @@ def expand_initial_particles(
     seed produced every particle.
     """
 
-    initial_batch, _ = _as_batched(initial_q, CEDEX_ALLEGRO_DIM, "initial q")
+    initial_batch, _ = _as_batched(initial_q, expected_dim, "initial q")
     if num_particles <= 0:
         raise ValueError("num_particles must be positive")
     if initial_batch.shape[0] > num_particles:
